@@ -265,12 +265,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
-        Target::Field { .. } => text
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|r| (1..=1000).contains(r))
-            .map(f64::from),
+        Target::Field { .. } => {
+            let t = text.trim();
+            if s.key == "frame_rate" && (t == "0" || t.eq_ignore_ascii_case("unlimited")) {
+                Some(1000.0)
+            } else {
+                t.parse::<u32>()
+                    .ok()
+                    .filter(|r| (1..=1000).contains(r))
+                    .map(f64::from)
+            }
+        }
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
