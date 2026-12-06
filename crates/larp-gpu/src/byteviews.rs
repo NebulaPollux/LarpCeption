@@ -111,6 +111,57 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+impl ByOffset {
+    fn create_view(
+        &self,
+        buffer: &ID3D12Resource,
+        desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+        offset: u64,
+        size: u64,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) -> HRESULT {
+        // SAFETY: both callers pass buffer views.
+        let view = unsafe { desc.Anonymous.Buffer };
+        let by_bytes = Desc {
+            format: desc.Format,
+            dimension: BYTE_OFFSET,
+            mapping: desc.Shader4ComponentMapping,
+            offset,
+            size,
+            stride: view.StructureByteStride,
+            flags: view.Flags,
+        };
+        // SAFETY: the device's own method, a live buffer, and a slot of ours.
+        let result = unsafe { (self.create)(self.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
+        if result.is_ok() {
+            crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        }
+        result
+    }
+}
+
+/// Use the title view's exact starting byte in a host buffer whose element
+/// grid does not match. Keep the view within the resource and let the
+/// runtime check the format's byte alignment.
+pub(crate) fn try_srv_at(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    element: u64,
+    base: u64,
+    width: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(device) = by_offset(device).filter(|_| element != 0) else { return false };
+    // SAFETY: the caller passes a buffer view.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let Some(offset) = view.FirstElement.checked_mul(element).and_then(|start| base.checked_add(start)) else {
+        return false;
+    };
+    let count = u64::from(view.NumElements).min(width.saturating_sub(offset) / element);
+    count > 0 && device.create_view(buffer, desc, offset, count * element, at).is_ok()
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -131,30 +182,19 @@ pub(crate) fn srv(
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
-    let by_bytes = Desc {
-        format: desc.Format,
-        dimension: BYTE_OFFSET,
-        mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
-        size: u64::from(view.NumElements) * element,
-        stride: view.StructureByteStride,
-        flags: view.Flags,
-    };
-    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
-    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
+    let offset = view.FirstElement * element;
+    let size = u64::from(view.NumElements) * element;
+    let made = by_offset.create_view(buffer, desc, offset, size, at);
     if made.is_err() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
                 error = %windows::core::Error::from(made),
                 format = desc.Format.0,
-                offset = format_args!("{:#x}", by_bytes.offset),
-                size = format_args!("{:#x}", by_bytes.size),
-                stride = by_bytes.stride,
-                flags = by_bytes.flags.0,
+                offset = format_args!("{offset:#x}"),
+                size = format_args!("{size:#x}"),
+                stride = view.StructureByteStride,
+                flags = view.Flags.0,
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });

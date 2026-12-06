@@ -9177,6 +9177,12 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
+    /// Geometry tile updates must follow earlier uploads to the same
+    /// reserved buffers. The wait covers work already sent to the copy queue.
+    pub(crate) fn geometry_tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue

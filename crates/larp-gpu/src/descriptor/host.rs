@@ -2750,8 +2750,10 @@ fn buffer_srv_on(
         crate::nullviews::BUFFER_MADE[crate::nullviews::MADE_AS_FLOAT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let element = element_size(&desc);
+    // The console has no component mapping; use the host default.
+    desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     // SAFETY: a buffer view's union member.
-    let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    let mut buffer = unsafe { desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view
     // not on an element of it, a buffer of the same bytes on the element's
     // grid where the copy has one (`Shadow::on_element`: title memory in
@@ -2762,6 +2764,13 @@ fn buffer_srv_on(
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
+                if let Some(host) = host()
+                    && crate::byteviews::try_srv_at(&host.device, &shadow.buffer, &desc, element, offset, shadow.host_shape().0, at)
+                {
+                    static RECOVERED: std::sync::Once = std::sync::Once::new();
+                    RECOVERED.call_once(|| tracing::info!(offset, element, "buffer view: restored using its exact byte offset"));
+                    return Some((None, 0));
+                }
                 once!(
                     offset,
                     element,
@@ -2808,10 +2817,7 @@ fn buffer_srv_on(
         );
         return None;
     }
-    // The console has no component mapping; one the host does not know is the default's.
-    if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
-        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    }
+    desc.Anonymous.Buffer = buffer;
     let host = host()?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.

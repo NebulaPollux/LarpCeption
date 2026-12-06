@@ -1,7 +1,12 @@
 // The entries of `sites::TABLE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
-&[
+{
+    // The host ray-tracing bridge constructs only triangle geometry.
+    // Tell the driver that these inline queries never visit procedural primitives.
+    const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
+
+    &[
     // IrradianceCache_ShadowTrace_WithFar (wave32, 64-bit node test). Per thread a shadow
     // ray from the probe's position towards the light (direction the negated constant
     // vector at +0x110 of the constant buffer, t max the constant at +0x44): a near query,
@@ -28,7 +33,7 @@
                 ray: [14, 16, 47, 17, 19, 21, 5],
                 view: 0x5c,
                 roots: &[0x384],
-                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x40,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(7, Meaning::Hit)],
@@ -50,7 +55,7 @@
                 ray: [46, 14, 15, 9, 17, 18, 13],
                 view: 0xb58,
                 roots: &[0xbc4],
-                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_FRONT_FACING_TRIANGLES,
+                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_FRONT_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x40,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(7, Meaning::Hit)],
@@ -92,7 +97,7 @@
                 ray: [18, 21, 23, 26, 19, 22, 24],
                 view: 0x62c,
                 roots: &[0x6b0],
-                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x80,
                 tmin: Tmin::Reg { reg: 7, test: 0xc80 },
                 outputs: &[(15, Meaning::Hit)],
@@ -114,7 +119,7 @@
                 ray: [8, 18, 20, 12, 44, 19, 25],
                 view: 0x5dc,
                 roots: &[0xec0],
-                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x40,
                 tmin: Tmin::Reg { reg: 7, test: 0x14d0 },
                 outputs: &[(14, Meaning::Hit)],
@@ -137,7 +142,7 @@
                 ray: [8, 21, 22, 23, 24, 25, 44],
                 view: 0x5dc,
                 roots: &[0xe30],
-                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES,
+                flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x40,
                 tmin: Tmin::Reg { reg: 7, test: 0x1c10 },
                 outputs: &[(14, Meaning::Hit)],
@@ -176,7 +181,7 @@
                 ray: [4, 1, 2, 3, 6, 9, 11],
                 view: 0x74,
                 roots: &[0xc4],
-                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
+                flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xd5,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(7, Meaning::Hit), (14, Meaning::Zero), (4, Meaning::CommittedTOrEntry)],
@@ -228,7 +233,7 @@
                 ray: [11, 25, 27, 30, 24, 26, 28],
                 view: 0x260,
                 roots: &[0x470],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x48,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -283,7 +288,7 @@
                 ray: [28, 33, 35, 37, 31, 34, 36],
                 view: 0x248,
                 roots: &[0x1360],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x48,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -341,7 +346,7 @@
                 ray: [27, 37, 38, 39, 40, 41, 42],
                 view: 0x260,
                 roots: &[0x1fb0],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x48,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -388,7 +393,7 @@
                 ray: [4, 26, 27, 29, 13, 8, 28],
                 view: 0x248,
                 roots: &[0x39cc],
-                flags: CULL_BACK_FACING_TRIANGLES,
+                flags: CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(23, Meaning::Hit), (4, Meaning::CommittedTOrEntry)],
@@ -452,7 +457,7 @@
                 ray: [20, 30, 32, 35, 29, 31, 33],
                 view: 0x34c,
                 roots: &[0x8d8],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -513,7 +518,7 @@
                 ray: [20, 26, 28, 31, 25, 27, 29],
                 view: 0x344,
                 roots: &[0xb38],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -571,7 +576,7 @@
                 ray: [17, 32, 34, 41, 31, 33, 35],
                 view: 0x344,
                 roots: &[0x2ab4],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -629,7 +634,7 @@
                 ray: [36, 40, 43, 46, 39, 41, 45],
                 view: 0x34c,
                 roots: &[0x39a8],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -690,7 +695,7 @@
                 ray: [28, 33, 36, 39, 32, 35, 37],
                 view: 0x34c,
                 roots: &[0xd48],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -751,7 +756,7 @@
                 ray: [17, 36, 38, 39, 40, 41, 42],
                 view: 0x344,
                 roots: &[0x45d4],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -804,7 +809,7 @@
                 ray: [14, 31, 33, 40, 30, 32, 35],
                 view: 0x7724,
                 roots: &[0x779c],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xff,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(19, Meaning::Hit), (14, Meaning::CommittedTOrEntry), (46, Meaning::Zero)],
@@ -841,7 +846,7 @@
                 ray: [29, 34, 35, 36, 37, 38, 39],
                 view: 0x344,
                 roots: &[0x51d8],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -910,7 +915,7 @@
                 ray: [21, 31, 33, 36, 30, 32, 34],
                 view: 0x98,
                 roots: &[0x7f0],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -971,7 +976,7 @@
                 ray: [21, 27, 29, 32, 26, 28, 30],
                 view: 0x7c,
                 roots: &[0xa54],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1029,7 +1034,7 @@
                 ray: [18, 33, 35, 42, 32, 34, 36],
                 view: 0x7c,
                 roots: &[0x29d4],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1087,7 +1092,7 @@
                 ray: [37, 41, 43, 47, 40, 42, 45],
                 view: 0x98,
                 roots: &[0x38c8],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1148,7 +1153,7 @@
                 ray: [29, 34, 37, 40, 33, 35, 39],
                 view: 0x98,
                 roots: &[0xc64],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1209,7 +1214,7 @@
                 ray: [18, 37, 39, 40, 41, 42, 43],
                 view: 0x7c,
                 roots: &[0x44f4],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1259,7 +1264,7 @@
                 ray: [18, 33, 35, 42, 32, 34, 37],
                 view: 0x6f90,
                 roots: &[0x7010],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xff,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(29, Meaning::Hit), (18, Meaning::CommittedTOrEntry), (48, Meaning::Zero)],
@@ -1295,7 +1300,7 @@
                 ray: [30, 35, 36, 37, 38, 39, 40],
                 view: 0x7c,
                 roots: &[0x50f8],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0x58,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1373,7 +1378,7 @@
                 ray: [28, 33, 35, 41, 26, 32, 36],
                 view: 0x600,
                 roots: &[0x7e8],
-                flags: CULL_BACK_FACING_TRIANGLES,
+                flags: CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xda,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1432,7 +1437,7 @@
                 ray: [37, 29, 42, 43, 44, 45, 46],
                 view: 0x1620,
                 roots: &[0x16c4],
-                flags: CULL_BACK_FACING_TRIANGLES,
+                flags: CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xda,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1494,7 +1499,7 @@
                 ray: [26, 29, 37, 43, 44, 45, 46],
                 view: 0x600,
                 roots: &[0x2280],
-                flags: CULL_BACK_FACING_TRIANGLES,
+                flags: CULL_BACK_FACING_TRIANGLES | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xda,
                 tmin: Tmin::Const(0.0),
                 outputs: &[
@@ -1548,7 +1553,7 @@
                 ray: [16, 34, 36, 43, 33, 35, 38],
                 view: 0x2ef4,
                 roots: &[0x2f6c],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xff,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(31, Meaning::Hit), (16, Meaning::CommittedTOrEntry), (49, Meaning::Zero)],
@@ -1585,7 +1590,7 @@
                 ray: [28, 36, 38, 45, 35, 37, 40],
                 view: 0x2ef4,
                 roots: &[0x3974],
-                flags: FORCE_NON_OPAQUE,
+                flags: FORCE_NON_OPAQUE | SKIP_PROCEDURAL_PRIMITIVES,
                 mask: 0xff,
                 tmin: Tmin::Const(0.0),
                 outputs: &[(33, Meaning::Hit), (28, Meaning::CommittedTOrEntry), (51, Meaning::Zero)],
@@ -1608,3 +1613,4 @@
         ],
     },
 ]
+}

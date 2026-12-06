@@ -51,7 +51,7 @@ unsafe extern "C" {
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
-        grow: i32,
+        check_growth: extern "C" fn(u64) -> i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -64,6 +64,70 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+
+extern "C" fn check_growth(bytes: u64) -> i32 {
+    i32::from(crate::cardmem::may_grow(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_11_0, Direct3D12::*, Dxgi::Common::*};
+
+    #[test]
+    fn texture_heap_reuse_skips_budget_query() -> windows::core::Result<()> {
+        static QUERIES: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count_growth(_: u64) -> i32 {
+            QUERIES.fetch_add(1, Relaxed);
+            1
+        }
+
+        // SAFETY: each call receives valid COM handles, descriptions and out pointers.
+        unsafe {
+            let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            let device = device.expect("WARP D3D12 device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).ok()?;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512, Height: 512, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let make = |desc: &D3D12_RESOURCE_DESC| -> windows::core::Result<(ID3D12Resource, u32, u64)> {
+                let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                larp_d3d12ma_texture(heaps, device.as_raw(), desc, D3D12_RESOURCE_STATE_COMMON.0,
+                    count_growth, &mut texture, &mut bytes, &mut how, &mut saved).ok()?;
+                assert!(!texture.is_null());
+                Ok((ID3D12Resource::from_raw(texture), how, bytes))
+            };
+            let (_first, first_flags, first_bytes) = make(&desc)?;
+            assert_eq!(first_flags & (8 | 16), 0);
+            assert_eq!(QUERIES.load(Relaxed), 1);
+            let (_second, second_flags, second_bytes) = make(&desc)?;
+            assert_eq!(second_flags & (8 | 16), 8 | 16);
+            assert_eq!(QUERIES.load(Relaxed), 1);
+            assert_eq!(first_bytes, second_bytes);
+            let other = D3D12_RESOURCE_DESC { MipLevels: 2, ..desc };
+            let (_third, third_flags, third_bytes) = make(&other)?;
+            assert_eq!(third_flags & 16, 0);
+            assert!(third_bytes > first_bytes);
+            let small = D3D12_RESOURCE_DESC { Width: 32, Height: 32, ..desc };
+            let (_small, small_flags, small_bytes) = make(&small)?;
+            let (_same, hit_flags, hit_bytes) = make(&small)?;
+            assert_ne!(hit_flags & 16, 0);
+            assert_eq!(small_flags & 4, hit_flags & 4);
+            assert_eq!(small_bytes, hit_bytes);
+        }
+        Ok(())
+    }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -120,7 +184,6 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -129,7 +192,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            check_growth,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -153,6 +216,12 @@ pub(crate) fn texture(
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if how & 8 != 0 {
+        crate::cardmem::add(crate::cardmem::REUSED_HEAP, 1);
+    }
+    if how & 16 != 0 {
+        crate::cardmem::add(crate::cardmem::REUSED_ALLOCATION_INFO, 1);
+    }
     if how & 4 != 0 {
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);

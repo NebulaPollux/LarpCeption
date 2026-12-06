@@ -1980,6 +1980,20 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) fn host_max_wave() -> u32 {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_WAVE.get() {
+        return lanes;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
+    pub(crate) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2165,7 +2179,7 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    host_max_wave() == 32
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -11802,29 +11816,44 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                // IMax 37, IMin 38, UMax 39, UMin 40
+                let (min_code, max_code) = if signed { (38, 37) } else { (40, 39) };
+                let i32t = self.s.t.i32;
+                let bin = |l: &mut Self, code, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, i32t, code, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = bin(self, min_code, a, b);
+                        bin(self, min_code, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = bin(self, max_code, a, b);
+                        bin(self, max_code, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let ks = [a, b, d].map(|x| self.s.m.int_k(x).map(|(_, v)| v as u32));
+                        let ordered = match ks {
+                            [None, Some(x), Some(y)] => Some((a, b, d, x, y)),
+                            [Some(x), None, Some(y)] => Some((b, a, d, x, y)),
+                            [Some(x), Some(y), None] => Some((d, a, b, x, y)),
+                            _ => None,
+                        };
+                        if let Some((v, p, q, x, y)) = ordered {
+                            let le = if signed {
+                                (x as i32) <= (y as i32)
+                            } else {
+                                x <= y
+                            };
+                            let (low, high) = if le { (p, q) } else { (q, p) };
+                            let t = bin(self, max_code, v, low);
+                            bin(self, min_code, t, high)
+                        } else {
+                            let lo = bin(self, min_code, a, b);
+                            let hi = bin(self, max_code, a, b);
+                            let t = bin(self, min_code, hi, d);
+                            bin(self, max_code, lo, t)
+                        }
                     }
                 }
             }

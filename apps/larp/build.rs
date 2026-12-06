@@ -109,6 +109,9 @@ fn compile(
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect"]);
+    if std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_none() {
+        command.arg("-DLARP_DISABLE_RT_POSITION_TELEMETRY");
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.

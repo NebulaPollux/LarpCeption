@@ -2643,6 +2643,32 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Use the same policy for the size query and the build. Only geometry
+/// that cannot be updated in place is eligible for the static fast-trace
+/// policy (`LARP_RT_PREFER_STATIC_TRACE=0` disables it).
+fn traversal_flags(top: bool, flags: u32) -> u32 {
+    const UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    static PREFER_STATIC: OnceLock<bool> = OnceLock::new();
+    if top || flags & UPDATE != 0 {
+        return flags;
+    }
+    let enabled = *PREFER_STATIC.get_or_init(|| {
+        std::env::var("LARP_RT_PREFER_STATIC_TRACE").ok().map(|v| v.trim() != "0").unwrap_or(true)
+    });
+    if !enabled || flags & (FAST_BUILD | FAST_TRACE) == FAST_TRACE {
+        return flags;
+    }
+    let selected = (flags & !FAST_BUILD) | FAST_TRACE;
+    static FIRST_CHANGED: std::sync::Once = std::sync::Once::new();
+    FIRST_CHANGED.call_once(|| {
+        tracing::info!(original = flags, selected, "ray tracing: static BLAS PREFER_FAST_TRACE enabled")
+    });
+    selected
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2658,7 +2684,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(traversal_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {

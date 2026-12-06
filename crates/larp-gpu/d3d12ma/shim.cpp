@@ -9,7 +9,7 @@
 // over the system's budget gets a heap of its own before the heaps there are looked at
 // (`CalcAllocationParams`, `AllocateMemory`), so their free space is never taken again and every
 // texture is a heap. A pool with a fixed heap size has no such path. Whether a pool may make a heap
-// is the caller's word (`grow`).
+// is reported against the caller's budget only after existing heaps have been tried.
 //
 // A small texture is placed on 4 KiB where the host allows it (`on_4k`): at the default alignment
 // every texture takes a multiple of 64 KiB, and most streamed textures are smaller than that. The
@@ -92,11 +92,58 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
     return false;
 }
 
+// The device's allocation requirements depend on the full description, not
+// on a texture's contents or initial state. Cache both alignments together;
+// each recording thread has a small, bounded table and takes no shared lock.
+struct TextureRequirements {
+    const Heaps* owner;
+    D3D12_RESOURCE_DESC desc;
+    D3D12_RESOURCE_ALLOCATION_INFO whole;
+    D3D12_RESOURCE_ALLOCATION_INFO small_info;
+    bool has_small;
+};
+
+static constexpr UINT32 REQUIREMENT_SLOTS = 128;
+static thread_local TextureRequirements requirements[REQUIREMENT_SLOTS] = {};
+
+static bool same_description(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
+    return a.Dimension == b.Dimension && a.Alignment == b.Alignment && a.Width == b.Width &&
+           a.Height == b.Height && a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels &&
+           a.Format == b.Format && a.SampleDesc.Count == b.SampleDesc.Count &&
+           a.SampleDesc.Quality == b.SampleDesc.Quality && a.Layout == b.Layout && a.Flags == b.Flags;
+}
+
+static TextureRequirements texture_requirements(Heaps* heaps, ID3D12Device* device,
+                                                const D3D12_RESOURCE_DESC& desc, bool* hit) {
+    const UINT64 fields[] = { static_cast<UINT64>(desc.Dimension), desc.Alignment, desc.Width, desc.Height,
+        desc.DepthOrArraySize, desc.MipLevels, static_cast<UINT64>(desc.Format), desc.SampleDesc.Count,
+        desc.SampleDesc.Quality, static_cast<UINT64>(desc.Layout), static_cast<UINT64>(desc.Flags) };
+    UINT64 hash = 14695981039346656037ull;
+    for (UINT64 value : fields) hash = (hash ^ value) * 1099511628211ull;
+    auto& entry = requirements[(hash ^ (hash >> 32)) & (REQUIREMENT_SLOTS - 1)];
+    *hit = entry.owner == heaps && same_description(entry.desc, desc);
+    if (*hit) return entry;
+
+    TextureRequirements next = {};
+    next.owner = heaps;
+    next.desc = desc;
+    next.whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (next.whole.SizeInBytes != UINT64_MAX) {
+        auto small_desc = desc;
+        next.small_info = next.whole;
+        next.has_small = on_4k(device, &small_desc, &next.small_info);
+        entry = next;
+    }
+    return next;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
+using CheckGrowth = BOOL (*)(UINT64 bytes);
+
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
-                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
+                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, CheckGrowth check_growth,
                      ID3D12Resource** texture, UINT32* how) {
     *texture = nullptr;
     *how = 0;
@@ -113,12 +160,17 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-        if (FAILED(hr) && !grow) {
+        if (SUCCEEDED(hr)) {
+            *how = 8;
+        } else {
+            // AllocateMemory has returned and holds no allocator lock here.
+            // Keep required textures even when the budget is already tight.
+            const BOOL within_budget = check_growth(heaps->block);
             in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
-            *how = 1;
+            *how = within_budget ? 0 : 1;
         }
     }
     if (FAILED(hr)) return hr;
@@ -133,33 +185,37 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     return hr;
 }
 
-// A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
-// `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
-// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
-// larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
+// A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size.
+// Existing space is used first (`how` 8), then growth is checked against the current budget
+// (`how` 1 if above target). A texture larger than a heap gets a heap of its own (`how` 2).
+// `how` has 16 added when allocation requirements were reused, 4 for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                           D3D12_RESOURCE_STATES state, CheckGrowth check_growth, ID3D12Resource** texture,
                                            UINT64* bytes, UINT32* how, UINT64* saved) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(device, &desc, &info)) {
-        *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
-            *how += 4;
-            *saved = whole.SizeInBytes - info.SizeInBytes;
+    bool hit = false;
+    const auto info = texture_requirements(heaps, device, desc, &hit);
+    const UINT32 cached = hit ? 16 : 0;
+    if (info.whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+    if (info.has_small) {
+        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        *bytes = info.small_info.SizeInBytes;
+        if (SUCCEEDED(place(heaps, device, &desc, &info.small_info, true, state, check_growth, texture, how))) {
+            *how |= 4 | cached;
+            *saved = info.whole.SizeInBytes - info.small_info.SizeInBytes;
             return S_OK;
         }
-        desc.Alignment = 0;
+        desc.Alignment = asked->Alignment;
     }
-    *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    *bytes = info.whole.SizeInBytes;
+    const HRESULT result = place(heaps, device, &desc, &info.whole, false, state, check_growth, texture, how);
+    *how |= cached;
+    return result;
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
