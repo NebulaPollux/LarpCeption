@@ -9,6 +9,7 @@ pub mod config;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
+pub mod phase;
 pub mod policy;
 
 pub use config::Config;

@@ -195,7 +195,12 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    // On Xbox UMA, `xmem_cache_writeback_range` (`0x4e4b670`) only runs a
+    // `clwb` cache-line writeback loop so the console GPU sees CPU writes in
+    // unified DRAM. On PC with `heapfeed::on()`, the host GPU never reads
+    // title memory directly (Larp already copied the range to upload memory
+    // via CPU), so skipping `clwb` avoids evicting hot CPU cache lines.
+    0
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up

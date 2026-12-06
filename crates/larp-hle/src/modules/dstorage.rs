@@ -446,7 +446,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // Cap default workers to 4 (background streaming I/O + zlib) so 16
+        // logical threads don't oversubscribe 8-core CPUs or stampede heap
+        // allocations against the title's render/subrender critical path.
+        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(4);
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -495,6 +498,17 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    // Background streaming I/O + zlib runs below normal priority (like
+    // `larp-pipelines-*`) so it never preempts frame recording threads.
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: plain call on the current thread.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {

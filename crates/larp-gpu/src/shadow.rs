@@ -3793,6 +3793,29 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OWNED_EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_IN_FLIGHT: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+static OWNED_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_WAIT_MTX: Mutex<()> = Mutex::new(());
+static OWNED_WAIT_CV: std::sync::Condvar = std::sync::Condvar::new();
+static OWNED_DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn owned_wait_in_flight(epoch: usize) {
+    if OWNED_IN_FLIGHT[epoch].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    OWNED_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    while OWNED_IN_FLIGHT[epoch].load(Ordering::SeqCst) != 0 {
+        guard = OWNED_WAIT_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(guard);
+    OWNED_WAITERS.fetch_sub(1, Ordering::SeqCst);
+}
 
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
 /// and bytes each, then those that found no upload buffer.
@@ -3897,6 +3920,12 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
+    OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
@@ -3945,8 +3974,12 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+
+    let prev = OWNED_IN_FLIGHT[epoch].fetch_sub(1, Ordering::SeqCst);
+    if prev == 1 && OWNED_WAITERS.load(Ordering::SeqCst) > 0 {
+        let _guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        OWNED_WAIT_CV.notify_all();
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -3961,12 +3994,18 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
-        s.staging.taken(send.arena, number);
-    }
+    let _drain = OWNED_DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (old_epoch, sends) = {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let old_epoch = OWNED_EPOCH.fetch_xor(1, Ordering::AcqRel);
+        OWNED_WAITING.store(false, Ordering::Release);
+        let sends = std::mem::take(&mut s.sends);
+        for send in &sends {
+            s.staging.taken(send.arena, number);
+        }
+        (old_epoch, sends)
+    };
+    owned_wait_in_flight(old_epoch);
     sends
 }
 

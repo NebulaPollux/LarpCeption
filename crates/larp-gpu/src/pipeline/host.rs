@@ -333,6 +333,9 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// Pre-filtered `(user_data_index, root_slot, dword)` for `RootType::Constants`
+    /// entries, used by `draw::State`'s constant-only fast-bind path.
+    pub(crate) const_user_data: Vec<(u32, u8, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
@@ -532,6 +535,15 @@ pub(crate) struct HostPipeline {
     /// (`crate::draw::State::quad_class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// Cached compute `USER_GROUP_BASE` `(root_param, dword_index)` for indirect
+    /// dispatch, and `Some` when this compute shader requires indirect split clamping
+    /// (`!indirect::bounded`). Avoids `Shader::translated()` + linear scan on every
+    /// `ExecuteIndirect`.
+    pub(crate) group_base: Option<(u32, u32)>,
+    pub(crate) indirect_split: Option<(u32, u32)>,
+    /// True when consecutive binds with only `Root::Constants` changes can
+    /// safely skip descriptor table / root view resolution.
+    pub(crate) fast_bind_const_only: bool,
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
@@ -622,6 +634,12 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                const_user_data: t
+                    .user_data
+                    .iter()
+                    .filter(|u| u.root == larp_shader::native::RootType::Constants)
+                    .map(|u| (u.index, u.slot, u.dword))
+                    .collect(),
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -788,6 +806,25 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let group_base = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = larp_shader::native::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                Some((param, word.index))
+            });
+            let indirect_split = group_base.filter(|_| {
+                bound
+                    .first()
+                    .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+                    .is_none()
+            });
+            let fast_bind_const_only = bound.iter().all(|s| {
+                !s.plan.memory
+                    && !s.plan.structures
+                    && !s.heap_structures
+                    && !s.walks_listed
+                    && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -801,6 +838,9 @@ impl HostPipeline {
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
+                group_base,
+                indirect_split,
+                fast_bind_const_only,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
             });
@@ -850,6 +890,13 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let fast_bind_const_only = bound.iter().all(|s| {
+                !s.plan.memory
+                    && !s.plan.structures
+                    && !s.heap_structures
+                    && !s.walks_listed
+                    && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
+            });
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -863,6 +910,9 @@ impl HostPipeline {
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
+                group_base: None,
+                indirect_split: None,
+                fast_bind_const_only,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
             });
@@ -979,6 +1029,13 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let fast_bind_const_only = bound.iter().all(|s| {
+            !s.plan.memory
+                && !s.plan.structures
+                && !s.heap_structures
+                && !s.walks_listed
+                && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
+        });
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -991,6 +1048,9 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
+            group_base: None,
+            indirect_split: None,
+            fast_bind_const_only,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             state: {

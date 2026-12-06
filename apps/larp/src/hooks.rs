@@ -1051,6 +1051,172 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     }
 }
 
+static PHASE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SUBRENDER_TASK: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn phase_subrender_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
+    let orig: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(ORIG_SUBRENDER_TASK.load(Ordering::Acquire)) };
+    let t0 = larp_core::phase::now_us();
+    let tag = if task != 0 {
+        let base = PHASE_BASE.load(Ordering::Relaxed);
+        let phase_obj = unsafe { *(task as *const usize) };
+        if phase_obj != 0 {
+            let phase_id = unsafe { *((phase_obj + 0x1c) as *const u32) } as usize;
+            let fn_rva = unsafe { *((phase_obj + 0x08) as *const usize) }.wrapping_sub(base);
+            ((phase_id & 0xFFFF) << 40) | (fn_rva & 0xFF_FFFF_FFFF)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let r = orig(task, gctx, async_ctx);
+    let t1 = larp_core::phase::now_us();
+    static NEXT_W: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    thread_local! {
+        static MY_W: u64 = NEXT_W.fetch_add(1, Ordering::Relaxed);
+    }
+    let tid = MY_W.with(|&id| id);
+    larp_core::phase::subrender_task(tid, t0, t1, tag);
+    r
+}
+
+static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const std::ffi::c_void,
+        compare_address: *const std::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_JOB_FUTEX").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
+/// user-space `WakeByAddressSingle` on `[slot + 0x10]` (zero ring-0 syscall
+/// when a worker is spinning or waking).
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !job_futex_enabled() || pool == 0 {
+        let orig: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        orig(pool, count);
+        return;
+    }
+    // SAFETY: `pool` is the engine's `SysDependency` worker pool struct.
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            count -= awake.load(Ordering::Acquire) as i32;
+        }
+        if count <= 0 {
+            return;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
+/// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    if !job_futex_enabled() {
+        let base = SYSDEP_BASE.load(Ordering::Relaxed);
+        unsafe {
+            let ev = ((slot + 0x18) as *const usize).read();
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
+            wait_fn(ev);
+        }
+        return;
+    }
+    unsafe {
+        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
+        for _ in 0..16 {
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let zero: u32 = 0;
+        let _ = WaitOnAddress(
+            (awake as *const std::sync::atomic::AtomicU32).cast(),
+            (&zero as *const u32).cast(),
+            4,
+            50,
+        );
+    }
+}
+
+fn install_sysdep_futex(base: usize) {
+    SYSDEP_BASE.store(base, Ordering::Release);
+    const WAKE_ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
+    ];
+    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    unsafe {
+        if let Err(e) = larp_loader::detour(
+            base + 0x4DA_4240,
+            WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!("SysDependency futex: wake detour not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_stub(base + 0x221_C3B9, WAIT_OLD, &stub) {
+            tracing::warn!("SysDependency futex: wait stub not placed: {e}");
+            return;
+        }
+    }
+    tracing::info!("SysDependency futex: installed (enabled={})", job_futex_enabled());
+}
+
+fn install_phase_probe(base: usize) {
+    PHASE_BASE.store(base, Ordering::Relaxed);
+    const ST_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28];
+    let _ = unsafe { larp_loader::detour(base + 0x43C_4370, ST_ENTRY, &[], phase_subrender_task as *const () as usize, &ORIG_SUBRENDER_TASK) };
+    tracing::info!("phase probe: hooked subrender_exec_task (0x43c4370)");
+}
+
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
@@ -1094,6 +1260,10 @@ pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
+    if larp_core::phase::enabled() {
+        install_phase_probe(base);
+    }
+    install_sysdep_futex(base);
     let places = [
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
         ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),

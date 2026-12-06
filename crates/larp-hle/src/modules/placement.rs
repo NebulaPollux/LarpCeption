@@ -373,6 +373,79 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+/// Maps `CreateThread` handle -> real RAGE 9 thread entry RVA (when started
+/// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority`
+/// can fix console-vs-PC priority inversions.
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
+    if thread.is_null() || parameter.is_null() {
+        return;
+    }
+    let Some(base) = crate::runtime::main_image() else { return };
+    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+        return;
+    }
+    // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    let rva = real_fn.wrapping_sub(base);
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(std::collections::HashMap::new).insert(thread as usize, rva);
+}
+
+/// Adjusts console thread priorities that cause severe priority inversion on
+/// 8-core PCs: boosts `Subrender:%02u` (`0x43c4140`) and `Render` (`0x23cefb0`
+/// wrapper -> `0x23cefe0`) to `THREAD_PRIORITY_HIGHEST` (+2), and lowers the
+/// pure-CPU audio mix worker (`0x221c1f0` at `TIME_CRITICAL` +15) and
+/// `SysDependency` job workers (`0x221c1f0` at +2) so they don't preempt
+/// Render & Subrender workers.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let rva = THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(thread as usize)).copied());
+    if let Some(rva) = rva {
+        let orig = priority;
+        match rva {
+            // Subrender recording workers (0 -> +2 HIGHEST)
+            0x43c_4140 if priority < 2 => priority = 2,
+            // Render thread (+1 -> +2 HIGHEST); `0x23cefb0` tail-calls `0x23cefe0`.
+            0x23c_efb0 | 0x23c_efe0 if priority < 2 => priority = 2,
+            // Audio mix worker (TIME_CRITICAL +15 -> 0 NORMAL, or
+            // `LARP_AUDIO_PRIO`) so pure-Rust Opus/FFT stays strictly below
+            // Render & Subrender workers (+2 HIGHEST) even under wake boost.
+            0x221_c1f0 if priority == 15 => {
+                priority = std::env::var("LARP_AUDIO_PRIO")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
+            }
+            // SysDependency job workers (+2 -> 0 NORMAL by default,
+            // overridable via `LARP_JOB_PRIO`) so wake-boosted job workers
+            // (8+1=9) stay strictly below Render & Subrender (+2 HIGHEST = 10)
+            // while remaining above dstorage/pipelines (7) and BVH (6).
+            0x221_c1f0 if priority == 2 => {
+                priority = std::env::var("LARP_JOB_PRIO")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .unwrap_or(0);
+            }
+            _ => {}
+        }
+        if priority != orig {
+            tracing::info!(
+                entry = format_args!("title+{rva:#x}"),
+                from = orig,
+                to = priority,
+                "thread priority adjusted for PC scheduling"
+            );
+        }
+    }
+    set(thread, priority)
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -386,12 +459,15 @@ pub extern "system" fn CreateThread(
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, id);
+        record_thread_entry(thread, start, parameter);
+        return thread;
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
+    record_thread_entry(thread, start, parameter);
     bind(thread, Side::Title);
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
@@ -540,7 +616,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
 

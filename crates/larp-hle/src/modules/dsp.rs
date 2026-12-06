@@ -15,9 +15,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{Ordering, fence};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -38,6 +39,7 @@ const FFT_LOG2: u32 = 11;
 const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Complex {
     re: f32,
@@ -111,6 +113,99 @@ fn fft_plan() -> &'static FftPlan {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fft_stage_avx2(buf: &mut [Complex; FFT_SIZE], twiddles: &[Complex], half: usize) {
+    use std::arch::x86_64::*;
+    let step = half << 1;
+    let base = buf.as_mut_ptr().cast::<f32>();
+    let tw = twiddles.as_ptr().cast::<f32>();
+    for block_start in (0..FFT_SIZE).step_by(step) {
+        let mut k = 0;
+        while k < half {
+            let i0 = (block_start + k) * 2;
+            let i1 = (block_start + k + half) * 2;
+            let u = unsafe { _mm256_loadu_ps(base.add(i0)) };
+            let v = unsafe { _mm256_loadu_ps(base.add(i1)) };
+            let w = unsafe { _mm256_loadu_ps(tw.add(k * 2)) };
+            let v_re = _mm256_moveldup_ps(v);
+            let v_im = _mm256_movehdup_ps(v);
+            let w_sw = _mm256_permute_ps::<0xB1>(w);
+            let t = _mm256_fmaddsub_ps(v_re, w, _mm256_mul_ps(v_im, w_sw));
+            unsafe {
+                _mm256_storeu_ps(base.add(i0), _mm256_add_ps(u, t));
+                _mm256_storeu_ps(base.add(i1), _mm256_sub_ps(u, t));
+            }
+            k += 4;
+        }
+    }
+}
+
+/// Register-tiled AVX2+FMA partitioned complex MAC: accumulates 16 complex
+/// bins (4 YMM registers) across all `num_partitions` before writing `acc`
+/// once, eliminating 2x memory traffic on `acc` per partition.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn convolve_partitions_avx2(
+    ring: &[Complex],
+    ir_partitions: &[Complex],
+    ring_head: usize,
+    num_partitions: usize,
+    acc: &mut [Complex],
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(acc.len(), HALF_BINS);
+    debug_assert!(ring.len() >= num_partitions * HALF_BINS);
+    debug_assert!(ir_partitions.len() >= num_partitions * HALF_BINS);
+    let rp = ring.as_ptr().cast::<f32>();
+    let ip = ir_partitions.as_ptr().cast::<f32>();
+    let ap = acc.as_mut_ptr().cast::<f32>();
+    let mut b = 0usize;
+    while b < HALF_BINS {
+        let mut c0 = _mm256_setzero_ps();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut c3 = _mm256_setzero_ps();
+        let boff = b * 2;
+        let mut slot = ring_head;
+        for k in 0..num_partitions {
+            let xbase = unsafe { rp.add(slot * (HALF_BINS * 2) + boff) };
+            let ibase = unsafe { ip.add(k * (HALF_BINS * 2) + boff) };
+
+            macro_rules! cmac {
+                ($c:ident, $off:expr) => {{
+                    let a = unsafe { _mm256_loadu_ps(xbase.add($off)) };
+                    let w = unsafe { _mm256_loadu_ps(ibase.add($off)) };
+                    let a_re = _mm256_moveldup_ps(a);
+                    let a_im = _mm256_movehdup_ps(a);
+                    let w_sw = _mm256_permute_ps::<0xB1>(w);
+                    let prod = _mm256_fmaddsub_ps(a_re, w, _mm256_mul_ps(a_im, w_sw));
+                    $c = _mm256_add_ps($c, prod);
+                }};
+            }
+            cmac!(c0, 0);
+            cmac!(c1, 8);
+            cmac!(c2, 16);
+            cmac!(c3, 24);
+
+            slot = if slot == 0 { num_partitions - 1 } else { slot - 1 };
+        }
+        unsafe {
+            _mm256_storeu_ps(ap.add(boff), c0);
+            _mm256_storeu_ps(ap.add(boff + 8), c1);
+            _mm256_storeu_ps(ap.add(boff + 16), c2);
+            _mm256_storeu_ps(ap.add(boff + 24), c3);
+        }
+        b += 16;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2_fma() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
+}
+
 /// In-place radix-2 DIT FFT (unnormalized for both forward and inverse).
 fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
     let plan = fft_plan();
@@ -125,10 +220,19 @@ fn fft(buf: &mut [Complex; FFT_SIZE], inverse: bool) {
     } else {
         &plan.fwd_twiddles
     };
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = has_avx2_fma();
     for stage in 0..FFT_LOG2 {
         let half = 1usize << stage;
-        let step = half << 1;
         let twiddles = &twiddles_all[(half - 1)..(half - 1 + half)];
+        #[cfg(target_arch = "x86_64")]
+        if avx2 && half >= 4 {
+            // SAFETY: CPU feature checked by `has_avx2_fma()`; `half` is a
+            // power of two >= 4 so `k` steps cleanly by 4.
+            unsafe { fft_stage_avx2(buf, twiddles, half) };
+            continue;
+        }
+        let step = half << 1;
         for block_start in (0..FFT_SIZE).step_by(step) {
             for k in 0..half {
                 let i0 = block_start + k;
@@ -210,13 +314,42 @@ impl ConvolutionState {
         self.ring[head_offset..head_offset + HALF_BINS]
             .copy_from_slice(&self.fft_buf[..HALF_BINS]);
 
-        self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
-        for k in 0..self.num_partitions {
-            let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
-            let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
-            let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
-            for b in 0..HALF_BINS {
-                x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = has_avx2_fma();
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: AVX2+FMA verified; `ring`, `ir_partitions`, and `fft_buf[..HALF_BINS]`
+            // have exact partition sizes.
+            unsafe {
+                convolve_partitions_avx2(
+                    &self.ring,
+                    &self.ir_partitions,
+                    self.ring_head,
+                    self.num_partitions,
+                    &mut self.fft_buf[..HALF_BINS],
+                );
+            }
+        } else {
+            self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
+            for k in 0..self.num_partitions {
+                let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
+                let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
+                let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
+                for b in 0..HALF_BINS {
+                    x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.fft_buf[..HALF_BINS].fill(Complex::ZERO);
+            for k in 0..self.num_partitions {
+                let slot = (self.ring_head + self.num_partitions - k) % self.num_partitions;
+                let x_part = &self.ring[slot * HALF_BINS..(slot + 1) * HALF_BINS];
+                let ir_part = &self.ir_partitions[k * HALF_BINS..(k + 1) * HALF_BINS];
+                for b in 0..HALF_BINS {
+                    x_part[b].mul_add_to(ir_part[b], &mut self.fft_buf[b]);
+                }
             }
         }
 
@@ -263,12 +396,118 @@ pub struct Status {
     result: HRESULT,
 }
 
+/// Runtime toggle for offloading mono convolution DSP work onto a dedicated
+/// background worker thread (`LARP_ASYNC_DSP=0` runs synchronously).
+fn async_dsp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_ASYNC_DSP").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        );
+        tracing::info!(async_dsp = on, "audio DSP: execution mode selected");
+        on
+    })
+}
+
+struct AsyncConv {
+    conv: Mutex<ConvolutionState>,
+    /// Reusable snapshot buffer of the submitted block's input samples (only
+    /// written when `pending == 0`, read by the worker while `pending == 1`).
+    input_copy: std::cell::UnsafeCell<Box<[f32; BLOCK_SIZE]>>,
+    pending: Mutex<bool>,
+    done: Condvar,
+}
+
+// SAFETY: `input_copy` is strictly serialized by `pending` (producer writes
+// only while `pending == false`, worker reads only while `pending == true`),
+// and `conv` is behind its own `Mutex`.
+unsafe impl Send for AsyncConv {}
+unsafe impl Sync for AsyncConv {}
+
+impl AsyncConv {
+    fn wait_idle(&self) {
+        let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while *p {
+            p = self.done.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct DspJob {
+    state: Arc<AsyncConv>,
+    output: usize,
+    gains: [f32; 2],
+    status: usize,
+    ticket: u32,
+}
+
+struct DspWorker {
+    queue: Mutex<VecDeque<DspJob>>,
+    cv: Condvar,
+}
+
+fn dsp_worker() -> &'static DspWorker {
+    static WORKER: OnceLock<DspWorker> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let w = DspWorker {
+            queue: Mutex::new(VecDeque::with_capacity(16)),
+            cv: Condvar::new(),
+        };
+        let ptr = &w as *const DspWorker as usize;
+        // NOTE: leak/OnceLock guarantees static lifetime; spawn after return
+        // below using the static reference instead.
+        let _ = ptr;
+        w
+    })
+}
+
+fn ensure_dsp_thread() -> &'static DspWorker {
+    let worker = dsp_worker();
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-dsp".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut q = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = worker.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.pop_front().unwrap()
+                    };
+                    {
+                        let mut conv = job.state.conv.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: `pending == true` guarantees exclusive read of `input_copy`;
+                        // `output` and `status` remain live until `XDspDeactivate` waits for `pending == false`.
+                        unsafe {
+                            let input = &*job.state.input_copy.get();
+                            let output = std::slice::from_raw_parts_mut(job.output as *mut f32, BLOCK_SIZE);
+                            conv.process(&input[..], output, job.gains);
+                            let status = &mut *(job.status as *mut Status);
+                            std::ptr::write_volatile(&mut status.result, S_OK);
+                            fence(Ordering::Release);
+                            std::ptr::write_volatile(&mut status.completed, job.ticket);
+                        }
+                    }
+                    {
+                        let mut p = job.state.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        *p = false;
+                        job.state.done.notify_all();
+                    }
+                }
+            });
+    });
+    worker
+}
+
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
     status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    convolution: Option<Arc<AsyncConv>>,
 }
 
 /// One block of work.
@@ -381,7 +620,14 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        convolution: ConvolutionState::from_desc(desc).map(|c| {
+            Arc::new(AsyncConv {
+                conv: Mutex::new(c),
+                input_copy: std::cell::UnsafeCell::new(Box::new([0.0f32; BLOCK_SIZE])),
+                pending: Mutex::new(false),
+                done: Condvar::new(),
+            })
+        }),
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -397,6 +643,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
     let stream = unsafe { Box::from_raw(stream) };
+    if let Some(conv) = &stream.convolution {
+        conv.wait_idle();
+    }
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
@@ -404,7 +653,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// runs asynchronously on a background worker thread (unless `LARP_ASYNC_DSP=0`);
+/// unsupported modes write silence synchronously.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -415,27 +665,59 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
-    if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
-            && !command.input.is_null()
-        {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            conv.process(input, output, command.gains);
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
-        }
-    }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
+    if !command.output.is_null()
+        && let Some(async_conv) = stream.convolution.as_ref()
+        && !command.input.is_null()
+    {
+        if async_dsp_enabled() {
+            async_conv.wait_idle();
+            // SAFETY: `pending == false` after `wait_idle`; `command.input` holds
+            // `BLOCK_SIZE` f32 samples.
+            unsafe {
+                let src = std::slice::from_raw_parts(command.input, BLOCK_SIZE);
+                (*async_conv.input_copy.get()).copy_from_slice(src);
+                std::ptr::write_volatile(&mut status.submitted, next);
+            }
+            if !ticket.is_null() {
+                // SAFETY: optional out parameter.
+                unsafe { ticket.write(next) };
+            }
+            {
+                let mut p = async_conv.pending.lock().unwrap_or_else(|e| e.into_inner());
+                *p = true;
+            }
+            let worker = ensure_dsp_thread();
+            {
+                let mut q = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_back(DspJob {
+                    state: Arc::clone(async_conv),
+                    output: command.output as usize,
+                    gains: command.gains,
+                    status: status as *mut Status as usize,
+                    ticket: next,
+                });
+            }
+            worker.cv.notify_one();
+            return S_OK;
+        }
+        async_conv.wait_idle();
+        let mut conv = async_conv.conv.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: mono 1024-sample convolution stream; title provides one
+        // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
+        let (input, output) = unsafe {
+            (
+                std::slice::from_raw_parts(command.input, BLOCK_SIZE),
+                std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
+            )
+        };
+        conv.process(input, output, command.gains);
+    } else if !command.output.is_null() {
+        let samples = (stream.frames * stream.channels) as usize;
+        // SAFETY: the title's output buffer holds one block of the stream.
+        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+    }
     // SAFETY: the status block is read by title code on other threads; the
     // release fence ensures output samples are visible before `completed`.
     unsafe {

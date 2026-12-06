@@ -2004,14 +2004,20 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
+/// Reads a `T` of title memory (fast in-place read with VEH fault backstop,
+/// falling back to `host::read_into` only on fault — avoids thousands of
+/// `ReadProcessMemory` kernel syscalls per frame reading CPU-side RT structs).
+#[inline]
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+    if at < 0x1_0000 {
         return None;
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+    if crate::safecopy::copy_known(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
+        return Some(v);
+    }
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 

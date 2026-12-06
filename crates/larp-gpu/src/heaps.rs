@@ -116,6 +116,11 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
 ]);
 
+/// Serializes 128 MiB `CreateHeap` calls per kind so a burst of simultaneous
+/// misses (e.g. from `dstorage` workers) creates one heap instead of N heaps
+/// at once; never held while `POOLS` is held by `put_back`.
+static CREATE: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -139,7 +144,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let try_existing = || -> Option<Option<(ID3D12Heap, usize, u64)>> {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -160,11 +165,22 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            return Some(Some((h.heap.clone(), i, at)));
         }
         if pool.refused {
-            return None;
+            return Some(None);
         }
+        None
+    };
+    if let Some(found) = try_existing() {
+        return found;
+    }
+    // Serialize heap creation per kind and re-check `POOLS` so concurrent
+    // misses share the single 128 MiB heap just created instead of allocating
+    // N * 128 MiB simultaneously.
+    let _creating = CREATE[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = try_existing() {
+        return found;
     }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,

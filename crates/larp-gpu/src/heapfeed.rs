@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -216,6 +216,10 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// Two-slot epoch flipped on drain so `written()` copies run in parallel
+    /// outside `FEED` while `take_for_send`/`send` wait only for copies from
+    /// the drained epoch.
+    epoch: usize,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -236,6 +240,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    epoch: 0,
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -244,6 +249,63 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
 });
+
+/// Serializes draining + epoch-wait in `take_for_send`/`send` without ever
+/// blocking `written()`.
+static DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Per-epoch count of `written()` calls currently executing `take()` outside
+/// `FEED`.
+static IN_FLIGHT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static WAIT_MTX: Mutex<()> = Mutex::new(());
+static WAIT_CV: Condvar = Condvar::new();
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard(usize);
+
+impl InFlightGuard {
+    #[inline]
+    fn enter(slot: usize) -> Self {
+        IN_FLIGHT[slot].fetch_add(1, Ordering::AcqRel);
+        Self(slot)
+    }
+}
+
+impl Drop for InFlightGuard {
+    #[inline]
+    fn drop(&mut self) {
+        // `SeqCst` pairs with `WAITERS.fetch_add(1, SeqCst)` in `wait_in_flight`
+        // so a waking thread can never miss a sleeping waiter.
+        if IN_FLIGHT[self.0].fetch_sub(1, Ordering::SeqCst) == 1 && WAITERS.load(Ordering::SeqCst) != 0 {
+            let _g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+            WAIT_CV.notify_all();
+        }
+    }
+}
+
+/// Waits for every `written()` copy in `slot` to finish before submitting the
+/// GPU copy list. Uses a short spin then blocks on a `Condvar` (never
+/// `SwitchToThread`/`yield_now`, which cannot yield to lower-priority worker
+/// threads on Windows and would cause priority-inversion starvation).
+#[inline]
+fn wait_in_flight(slot: usize) {
+    if IN_FLIGHT[slot].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        if IN_FLIGHT[slot].load(Ordering::Acquire) == 0 {
+            return;
+        }
+    }
+    WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    while IN_FLIGHT[slot].load(Ordering::SeqCst) != 0 {
+        g = WAIT_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    WAITERS.fetch_sub(1, Ordering::Release);
+}
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -356,6 +418,17 @@ impl Feed {
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
+
+    /// Reserves upload memory and queues the copy metadata under `FEED`,
+    /// returning the mapped upload pointer so the caller can run `take()`
+    /// in parallel after releasing `FEED`.
+    fn queue_deferred(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<*mut u8, Want> {
+        let len = (to - from) as u64;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        QUEUED.store(true, Ordering::Release);
+        Ok(data)
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -461,19 +534,38 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
-/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// Calls `f(a, b)` for each subrange of `[from, to)` outside `skip` (sorted
+/// and apart), in order, without allocating. Stops early if `f` returns false.
+fn for_each_outside(from: usize, to: usize, skip: &[(usize, usize)], mut f: impl FnMut(usize, usize) -> bool) {
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
-        if a > at {
-            out.push((at, a));
+    for &(a, b) in skip {
+        if b <= from {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at && !f(at, a) {
+            return;
         }
         at = at.max(b);
+        if at >= to {
+            return;
+        }
     }
     if at < to {
-        out.push((at, to));
+        let _ = f(at, to);
     }
+}
+
+/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+#[cfg(feature = "diagnostics")]
+fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for_each_outside(from, to, skip, |a, b| {
+        out.push((a, b));
+        true
+    });
     out
 }
 
@@ -488,9 +580,10 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. Upload pieces are reserved and queued
+/// under `FEED`, then `take()` runs in parallel outside `FEED` guarded by
+/// `IN_FLIGHT[epoch]`, so `take_for_send`/`send` wait only for copies queued
+/// prior to draining.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -507,52 +600,128 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let measure_held = tracing::enabled!(tracing::Level::DEBUG);
     loop {
-        let mut feed = feed();
-        let held = std::time::Instant::now();
-        let Some(heap) = &feed.heap else {
-            drop(feed);
-            drop(made);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
-            return;
-        };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
-        // The range that wants upload memory, and where it begins.
+        let mut inline_copies: [(usize, *mut u8, usize); 8] = [(0, std::ptr::null_mut(), 0); 8];
+        let mut inline_len = 0usize;
+        let mut spill_copies: Vec<(usize, *mut u8, usize)> = Vec::new();
+        let mut in_flight_guard: Option<InFlightGuard> = None;
         let mut wanted: Option<(Want, usize)> = None;
-        if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+        {
+            let mut feed = feed();
+            let held = measure_held.then(std::time::Instant::now);
+            let Some(heap) = &feed.heap else {
+                drop(feed);
+                drop(made);
+                count(DROPPED, 1);
+                count(DROPPED + 1, len as u64);
+                return;
+            };
+            let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+            if from < to {
+                #[cfg(feature = "diagnostics")]
+                let has_model = feed.model.is_some();
+                #[cfg(not(feature = "diagnostics"))]
+                let has_model = false;
+
+                let mut kept = 0usize;
+                if has_model {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let pieces = outside(from, to, &feed.cards_own);
+                        for (a, b) in pieces {
+                            match feed.queue(start, a, b, &mut made) {
+                                Ok(()) => {
+                                    kept += b - a;
+                                    count(2 * event as usize, 1);
+                                    count(2 * event as usize + 1, (b - a) as u64);
+                                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                        follow.stated(a, b, event, model, start);
+                                    }
+                                }
+                                Err(want) => {
+                                    wanted = Some((want, a));
+                                    break;
+                                }
+                            }
                         }
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                } else {
+                    let slot = feed.epoch & 1;
+                    let mut ranges: [(usize, usize); 8] = [(0, 0); 8];
+                    let mut ranges_len = 0usize;
+                    let mut ranges_spill: Vec<(usize, usize)> = Vec::new();
+                    for_each_outside(from, to, &feed.cards_own, |a, b| {
+                        if ranges_len < ranges.len() {
+                            ranges[ranges_len] = (a, b);
+                            ranges_len += 1;
+                        } else {
+                            ranges_spill.push((a, b));
+                        }
+                        true
+                    });
+                    let mut process = |a: usize, b: usize| -> bool {
+                        match feed.queue_deferred(start, a, b, &mut made) {
+                            Ok(data) => {
+                                if in_flight_guard.is_none() {
+                                    in_flight_guard = Some(InFlightGuard::enter(slot));
+                                }
+                                let n = b - a;
+                                if inline_len < inline_copies.len() {
+                                    inline_copies[inline_len] = (a, data, n);
+                                    inline_len += 1;
+                                } else {
+                                    spill_copies.push((a, data, n));
+                                }
+                                kept += n;
+                                count(2 * event as usize, 1);
+                                count(2 * event as usize + 1, n as u64);
+                                true
+                            }
+                            Err(want) => {
+                                wanted = Some((want, a));
+                                false
+                            }
+                        }
+                    };
+                    let mut ok = true;
+                    for &(a, b) in &ranges[..ranges_len] {
+                        if !process(a, b) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        for &(a, b) in &ranges_spill {
+                            if !process(a, b) {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-            // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
-            if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+                // The card's own bytes passed over in this section.
+                let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+                if kept < passed {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
+                    }
+                    count(REFUSED + 1, (passed - kept) as u64);
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
+            }
+            drop(feed);
+            if let Some(held) = held {
+                count(HELD_US, held.elapsed().as_micros() as u64);
             }
         }
-        drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        // Copy reserved pieces into upload memory in parallel outside `FEED`.
+        for &(src, dst, n) in &inline_copies[..inline_len] {
+            take(src, dst, n);
+        }
+        for &(src, dst, n) in &spill_copies {
+            take(src, dst, n);
+        }
+        drop(in_flight_guard);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1615,16 +1784,28 @@ pub(crate) fn queued() -> bool {
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (queued, buffer, wait_slot) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
+        let wait_slot = if !queued.is_empty() {
+            let slot = feed.epoch & 1;
+            feed.epoch ^= 1;
+            Some(slot)
+        } else {
+            None
+        };
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), wait_slot)
     };
+    if let Some(slot) = wait_slot {
+        wait_in_flight(slot);
+    }
+    drop(_drain);
     if queued.is_empty() {
         return None;
     }
@@ -1639,16 +1820,28 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (queued, buffer, wait_slot) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
+        let wait_slot = if !queued.is_empty() {
+            let slot = feed.epoch & 1;
+            feed.epoch ^= 1;
+            Some(slot)
+        } else {
+            None
+        };
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), wait_slot)
     };
+    if let Some(slot) = wait_slot {
+        wait_in_flight(slot);
+    }
+    drop(_drain);
     if queued.is_empty() {
         return;
     }

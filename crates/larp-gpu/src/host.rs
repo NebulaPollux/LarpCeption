@@ -1763,6 +1763,13 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
+static ON_FRAME_PRESENT: OnceLock<fn(u32, u64)> = OnceLock::new();
+
+/// Sets a lightweight per-frame callback `(interval_us, total_draws)`.
+pub fn on_frame_present(cb: fn(u32, u64)) {
+    let _ = ON_FRAME_PRESENT.set(cb);
+}
+
 /// What each of the layer's threads that does a frame's work beside the
 /// title's threads calls first (`larp-hle`'s placement: binds it where
 /// the title's threads run).
@@ -2017,6 +2024,41 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
+        // Disable D3D12 / driver background shader recompilation ("D3D Background Thread"s)
+        // by default: on CPU-bound systems (0 ms GPU wait), NVIDIA's background compiler threads
+        // burn 15-35% of all CPU across 3-6 cores for minutes during gameplay, causing heavy
+        // frame-time drops and stutters. Set `LARP_D3D_BG_WORK=1` to keep driver background work on.
+        if !std::env::var_os("LARP_D3D_BG_WORK").is_some_and(|v| v == "1") {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+            };
+            match device.cast::<ID3D12Device6>() {
+                Ok(dev6) => {
+                    match dev6.SetBackgroundProcessingMode(
+                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            tracing::info!(
+                                "host device: D3D12 background shader recompilation disabled (SetBackgroundProcessingMode)"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::info!(
+                                error = %e,
+                                "host device: SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) refused (Windows Developer Mode required)"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "host device: ID3D12Device6 unavailable");
+                }
+            }
+        }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -7045,6 +7087,15 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        struct CopyPhaseGuard(u64);
+        impl Drop for CopyPhaseGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    larp_core::phase::copy_send_done(larp_core::phase::now_us().saturating_sub(self.0));
+                }
+            }
+        }
+        let _copy_phase = CopyPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let opt = crate::perf_flags::opt_copy_batch();
         let mut runs = copy_runs(copies);
         if runs.is_empty() {
@@ -9463,6 +9514,15 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        struct SubmitPhaseGuard(u64);
+        impl Drop for SubmitPhaseGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    larp_core::phase::host_submit_done(self.0, larp_core::phase::now_us());
+                }
+            }
+        }
+        let _submit_phase = SubmitPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -13046,8 +13106,21 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval_us = if let Some(before) = self.presented.replace(now) {
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            us
+        } else {
+            0
+        };
+        let total_drawn = crate::draw::drawn();
+        if let Some(cb) = ON_FRAME_PRESENT.get() {
+            cb(interval_us, total_drawn);
+        }
+        if larp_core::phase::enabled() {
+            static PREV_DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let prev = PREV_DRAWN.swap(total_drawn, Ordering::Relaxed);
+            larp_core::phase::present_end(total_drawn.saturating_sub(prev));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
