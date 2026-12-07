@@ -11,6 +11,7 @@ pub mod logging;
 pub mod pad;
 pub mod phase;
 pub mod policy;
+pub mod switch;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
