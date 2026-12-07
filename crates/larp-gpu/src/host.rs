@@ -15558,9 +15558,10 @@ fn switch_borderless(hwnd: HWND) {
         let exact = env_on("LARP_BORDERLESS_EXACT");
         let avoid_direct_flip =
             !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
-        let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
+        let borderless_h = if avoid_direct_flip { (m.bottom - m.top) + 1 } else { m.bottom - m.top };
+        // To stay in DWM Composed Flip the window must differ from the monitor size: making it
+        // 1 px taller (not shorter) leaves no row uncovered so the taskbar top row does not show
+        // beneath the picture when rendering above monitor resolution (e.g. 4K on 1440p).
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if avoid_direct_flip { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(

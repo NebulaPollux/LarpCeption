@@ -42,6 +42,7 @@ mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
 
+pub use console_insn::patches_start;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
