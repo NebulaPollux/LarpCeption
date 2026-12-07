@@ -339,6 +339,87 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
+/// Queries and resets hardware write-watch dirty bits at 4 KiB granularity for
+/// `[start, start + len)`, updating the shared 64 KiB journal so overlapping
+/// `Shadow` copies never miss writes, and unioning any 64 KiB pages recorded
+/// in the journal after `since` (e.g. cleared by `ask_once`).
+///
+/// Returns `None` if the range is not `MEM_WRITE_WATCH` memory. When `since == 0`
+/// (initial baseline), resets dirty bits and returns `Some((now, Vec::new()))`.
+/// Otherwise returns `Some((now, merged_byte_spans_relative_to_start))`.
+pub(crate) fn dirty_4k_spans(start: usize, len: usize, since: u64) -> Option<(u64, Vec<(usize, usize)>)> {
+    if len == 0 {
+        return Some((since, Vec::new()));
+    }
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let end = start.checked_add(len)?;
+    let a4 = start & !(KERNEL_PAGE - 1);
+    let b4 = end.next_multiple_of(KERNEL_PAGE);
+    let mut count = (b4 - a4) / KERNEL_PAGE;
+    let (first_64k, last_64k) = (start / PAGE, end.div_ceil(PAGE));
+
+    let mut j_guard = journal_write();
+    let j = &mut *j_guard;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0u32;
+    // SAFETY: `j.found` holds at least `count` entries; `a4..b4` is page-aligned.
+    let rc = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            a4 as *const _,
+            b4 - a4,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    j.asked += 1;
+    let now = j.asked;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if since > 0 {
+        for (&p, &w) in j.written.range(first_64k..last_64k) {
+            if w > since {
+                let s = (p * PAGE).max(start);
+                let e = ((p + 1) * PAGE).min(end);
+                if s < e {
+                    spans.push((s - start, e - start));
+                }
+            }
+        }
+    }
+    let gran = (granularity as usize).max(KERNEL_PAGE);
+    for i in 0..count {
+        let addr = j.found[i];
+        j.written.insert(addr / PAGE, now);
+        if since > 0 {
+            let s = addr.max(start);
+            let e = addr.saturating_add(gran).min(end);
+            if s < e {
+                spans.push((s - start, e - start));
+            }
+        }
+    }
+    drop(j_guard);
+
+    if since == 0 || spans.is_empty() {
+        return Some((now, Vec::new()));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    Some((now, merged))
+}
+
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
@@ -1858,5 +1939,65 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod dirty_4k_tests {
+    use super::*;
+
+    #[test]
+    fn dirty_4k_spans_tracks_merges_overlaps_and_fallbacks() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let len = 128 * 1024;
+        // SAFETY: allocates a private 128 KiB write-watched region freed at test end.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+
+        // Initial reset (since=0) returns empty spans and a nonzero generation.
+        let (g0, spans0) = dirty_4k_spans(base, len, 0).expect("write-watched region must succeed");
+        assert!(g0 > 0);
+        assert!(spans0.is_empty());
+
+        // Unmodified memory returns empty spans.
+        let (g1, spans1) = dirty_4k_spans(base, len, g0).unwrap();
+        assert!(spans1.is_empty());
+
+        // Write disjoint 4 KiB pages 0 and 3 -> two separate 4 KiB spans.
+        unsafe {
+            *(base as *mut u8) = 1;
+            *((base + 3 * 4096 + 17) as *mut u8) = 2;
+        }
+        let (g2, spans2) = dirty_4k_spans(base, len, g1).unwrap();
+        assert_eq!(spans2, vec![(0, 4096), (3 * 4096, 4 * 4096)]);
+
+        // Write adjacent pages 1 and 2 -> merged into one 8 KiB span.
+        unsafe {
+            *((base + 4096) as *mut u8) = 3;
+            *((base + 2 * 4096) as *mut u8) = 4;
+        }
+        let (g3, spans3) = dirty_4k_spans(base, len, g2).unwrap();
+        assert_eq!(spans3, vec![(4096, 3 * 4096)]);
+
+        // Journal overlap: write page in second 64 KiB block, then have `writes()` clear
+        // the kernel dirty bit first. `dirty_4k_spans(..., g3)` MUST still report it via JOURNAL.
+        unsafe {
+            *((base + PAGE + 500) as *mut u8) = 5;
+        }
+        let _ = writes(base + PAGE, base + 2 * PAGE);
+        let (_g4, spans4) = dirty_4k_spans(base, len, g3).unwrap();
+        assert_eq!(spans4, vec![(PAGE, 2 * PAGE)]);
+
+        // Non-write-watched memory returns None (triggers clean fallback).
+        let plain = vec![0u8; 8192];
+        assert!(dirty_4k_spans(plain.as_ptr() as usize, plain.len(), 0).is_none());
+
+        unsafe {
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
     }
 }

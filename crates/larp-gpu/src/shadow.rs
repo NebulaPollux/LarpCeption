@@ -128,6 +128,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Journal generation of the last `watch::dirty_4k_spans` reset for an
+    /// `uploaded` buffer object (`0` = uninitialized, `u64::MAX` = not write-watched).
+    bufobj_asked: AtomicU64,
+    /// Serializes incremental dirty-page uploads for an `uploaded` buffer object.
+    bufobj_upload_lock: Mutex<()>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1955,6 +1960,8 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            bufobj_asked: AtomicU64::new(0),
+            bufobj_upload_lock: Mutex::new(()),
             readback: None,
             held: Default::default(),
         }
@@ -2176,6 +2183,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::perf_flags::opt_bufobj_dirty_upload() {
+            let init_gen = match crate::watch::dirty_4k_spans(start as usize, len as usize, 0) {
+                Some((now, _)) => now,
+                None => u64::MAX,
+            };
+            *shadow.bufobj_asked.get_mut() = init_gen;
+        }
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3652,6 +3667,31 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
+            #[cfg(not(feature = "diagnostics"))]
+            if crate::perf_flags::opt_bufobj_dirty_upload() {
+                let _guard = shadow.bufobj_upload_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let since = shadow.bufobj_asked.load(Ordering::Acquire);
+                if since != 0 && since != u64::MAX {
+                    match crate::watch::dirty_4k_spans(shadow.start as usize, shadow.len as usize, since) {
+                        Some((now, spans)) => {
+                            shadow.bufobj_asked.store(now, Ordering::Release);
+                            if spans.is_empty() {
+                                return crate::bufobj::Closed::BeforeUse;
+                            }
+                            let dirty_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
+                            if (dirty_bytes as u64) * 4 < shadow.len * 3 {
+                                owned_upload_spans(&shadow, &spans, dirty_bytes as u64, Upload::Written);
+                                return crate::bufobj::Closed::Sent;
+                            }
+                        }
+                        None => {
+                            shadow.bufobj_asked.store(u64::MAX, Ordering::Release);
+                        }
+                    }
+                }
+                owned_upload(&shadow, Upload::Written);
+                return crate::bufobj::Closed::Sent;
+            }
             owned_upload(&shadow, Upload::Written);
             crate::bufobj::Closed::Sent
         }
@@ -3756,6 +3796,7 @@ pub(crate) enum Upload {
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
+    pub(crate) dst_at: u64,
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
@@ -3922,7 +3963,7 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
     OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, dst_at: 0, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
     drop(sends);
 
@@ -3979,6 +4020,76 @@ fn owned_upload_held(
     if prev == 1 && OWNED_WAITERS.load(Ordering::SeqCst) > 0 {
         let _guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
         OWNED_WAIT_CV.notify_all();
+    }
+}
+
+/// Uploads only the dirty byte subranges `spans` (`(offset, end)` relative to
+/// `shadow.start`) of an `uploaded` buffer object into one contiguous staging piece.
+#[cfg(not(feature = "diagnostics"))]
+fn owned_upload_spans(shadow: &Arc<Shadow>, spans: &[(usize, usize)], total_len: u64, why: Upload) {
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(total_len, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
+                OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+                let mut cursor = 0u64;
+                for &(a, b) in spans {
+                    let span_len = (b - a) as u64;
+                    sends.sends.push(OwnedSend {
+                        copy: shadow.clone(),
+                        upload: upload.clone(),
+                        dst_at: a as u64,
+                        offset: offset + cursor,
+                        len: span_len,
+                        arena,
+                    });
+                    cursor += span_len;
+                }
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made);
+
+                // SAFETY: `data` points to `total_len` mapped bytes in the upload piece.
+                let into = unsafe { std::slice::from_raw_parts_mut(data, total_len as usize) };
+                let mut dst_off = 0usize;
+                for &(a, b) in spans {
+                    let span_len = b - a;
+                    let dst = &mut into[dst_off..dst_off + span_len];
+                    if !crate::host::read_title((shadow.start as usize + a) as *const u8, dst) {
+                        dst.fill(0);
+                    }
+                    dst_off += span_len;
+                }
+                if let Some(object) = &shadow.uploaded {
+                    let why = match why {
+                        Upload::First => crate::bufobj::Sent::First,
+                        Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+                    };
+                    crate::bufobj::sent(object, why, into);
+                }
+
+                let prev = OWNED_IN_FLIGHT[epoch].fetch_sub(1, Ordering::SeqCst);
+                if prev == 1 && OWNED_WAITERS.load(Ordering::SeqCst) > 0 {
+                    let _guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+                    OWNED_WAIT_CV.notify_all();
+                }
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload(shadow);
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
