@@ -412,6 +412,16 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    #[cfg(feature = "pgo-gen")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: Linked by `-Cprofile-generate` (`compiler-rt` profile runtime).
+        // Calling explicitly ensures `.profraw` flushes before `TerminateProcess`.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "PGO: flushed LLVM profile before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
