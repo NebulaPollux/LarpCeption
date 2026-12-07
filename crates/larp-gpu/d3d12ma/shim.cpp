@@ -22,6 +22,20 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <cstdlib>
+#include <cstring>
+
+// Best-fit texture heap packing (`STRATEGY_MIN_MEMORY` by default; `LARP_TEXHEAP_FIT=0`
+// restores D3D12MA's default balanced choice). Cuts stranded free VRAM inside texture heaps
+// without adding any allocation locks.
+static D3D12MA::ALLOCATION_FLAGS texheap_fit() {
+    static const D3D12MA::ALLOCATION_FLAGS flags = [] {
+        const char* v = std::getenv("LARP_TEXHEAP_FIT");
+        return (v && std::strcmp(v, "0") == 0) ? D3D12MA::ALLOCATION_FLAG_NONE
+                                               : D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+    }();
+    return flags;
+}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -160,7 +174,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = texheap_fit() | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (SUCCEEDED(hr)) {
             *how = 8;
@@ -168,7 +182,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             // AllocateMemory has returned and holds no allocator lock here.
             // Keep required textures even when the budget is already tight.
             const BOOL within_budget = check_growth(heaps->block);
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = texheap_fit();
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = within_budget ? 0 : 1;
         }

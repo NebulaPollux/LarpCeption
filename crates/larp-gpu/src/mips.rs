@@ -1709,7 +1709,8 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let floor = kept_floor().min(self.limit);
+        while free < asked && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -1760,9 +1761,40 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     Some(mb.min(1 << 20) << 20)
 }
 
+/// Minimum kept mip textures retained even while over the VRAM target
+/// (`LARP_KEPT_FLOOR_MB`, default `384` MiB; `0` disables). Prevents dropping
+/// all kept textures to 0 MB and thrashing the streamer on tight budgets,
+/// while having zero effect while under budget.
+fn kept_floor() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let bytes = parse_kept_floor(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
+        tracing::info!(
+            mb = bytes >> 20,
+            "kept mip levels: over-budget retention floor (LARP_KEPT_FLOOR_MB)"
+        );
+        bytes
+    })
+}
+
+fn parse_kept_floor(value: Option<&str>) -> u64 {
+    let mb = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(384);
+    mb.min(1 << 20) << 20
+}
+
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, parse_kept_cap, parse_kept_floor};
+
+    #[test]
+    fn kept_floor_defaults_to_384_mib_and_allows_zero() {
+        assert_eq!(parse_kept_floor(None), 384 << 20);
+        assert_eq!(parse_kept_floor(Some("0")), 0);
+        assert_eq!(parse_kept_floor(Some(" 256 ")), 256 << 20);
+        assert_eq!(parse_kept_floor(Some("invalid")), 384 << 20);
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
