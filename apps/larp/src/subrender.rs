@@ -1133,6 +1133,15 @@ extern "C" fn on_light_at_3f() -> usize {
         // Depth copy (`0x11018c0`) is executed by Part A on GPU before Part B/C submits.
         *((tls + 0x973) as *mut u8) = 1;
         *((tls + 0x974) as *mut u32) = 0;
+        // Stochastic RT Reflections per-thread TLS state set by Part A (`0x15b5723` ->
+        // `0x358f5a0(0)` and `0x15b5728` -> `0x3598ef0`) and read by Part B (`0x3599560`,
+        // `0x359a320`, `0x3591060`, `0x3595e10`, `0x3596520` Stochastic Reflections Upscale,
+        // `0x4d57c0`, `0x3598130`) and Part C (`0x35db660` -> `0x55bef60`). Without these,
+        // workers whose TLS had `0x9a4 == 0` or stale `0x9a0` skipped the second half of
+        // `0x3599560` and took the fallback `0x3594660` branch instead of `0x3594a70`.
+        *((tls + 0x9A0) as *mut u32) = 0;
+        *((tls + 0x9A4) as *mut u8) = 1;
+        *((tls + 0x9A5) as *mut u8) = 0;
 
         let bind_gbuffers: extern "system" fn(usize) = std::mem::transmute(base + 0x050D_0D10);
         let bind_depth_srv: extern "system" fn() = std::mem::transmute(base + 0x050C_CB70);
