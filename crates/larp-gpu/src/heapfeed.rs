@@ -192,6 +192,7 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) inplace: bool,
 }
 
 /// The card buffer and what it is of.
@@ -409,12 +410,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -425,9 +426,32 @@ impl Feed {
     fn queue_deferred(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<*mut u8, Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, inplace: false });
         QUEUED.store(true, Ordering::Release);
         Ok(data)
+    }
+
+    /// Queues copies of `[from, to)` reading directly from placed section
+    /// buffers in title RAM (`LARP_INPLACE=1`), with zero CPU memcpy and no
+    /// upload staging memory.
+    fn queue_in_place(&mut self, start: usize, from: usize, to: usize, sources: &[crate::inplace::Source]) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            take(from, model[from - start..to - start].as_mut_ptr(), to - from);
+        }
+        for s in sources.iter().filter(|s| s.at < to && s.at + s.len as usize > from) {
+            let (lo, hi) = (from.max(s.at), to.min(s.at + s.len as usize));
+            self.queued.push(Queued {
+                buffer: s.buffer.clone(),
+                offset: s.offset + (lo - s.at) as u64,
+                arena: None,
+                at: (lo - start) as u64,
+                len: (hi - lo) as u64,
+                inplace: true,
+            });
+        }
+        QUEUED.store(true, Ordering::Release);
+        crate::inplace::counted_in_place((to - from) as u64);
     }
 }
 
@@ -493,6 +517,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        if crate::inplace::mode() != crate::inplace::Mode::Off
+            && let Some(host) = crate::host::host()
+        {
+            crate::inplace::probe_heap(&host.device, start, end);
+        }
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -594,6 +623,14 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // `LARP_INPLACE=1`: resolve placed section buffers for cache write-backs
+    // and transient releases before taking `FEED` (never hold `FEED` during
+    // `titleviews` / D3D12 heap or buffer creation).
+    let mut in_place: Vec<crate::inplace::Source> = Vec::new();
+    let in_place_ok = stop != 0
+        && matches!(event, Event::WriteBack | Event::TransientRelease)
+        && crate::inplace::on()
+        && crate::inplace::sources(address.max(start), end.min(stop) - address.max(start), &mut in_place);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -630,18 +667,28 @@ pub fn written(address: usize, len: usize, event: Event) {
                     {
                         let pieces = outside(from, to, &feed.cards_own);
                         for (a, b) in pieces {
-                            match feed.queue(start, a, b, &mut made) {
-                                Ok(()) => {
-                                    kept += b - a;
-                                    count(2 * event as usize, 1);
-                                    count(2 * event as usize + 1, (b - a) as u64);
-                                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                                        follow.stated(a, b, event, model, start);
-                                    }
+                            if in_place_ok {
+                                feed.queue_in_place(start, a, b, &in_place);
+                                kept += b - a;
+                                count(2 * event as usize, 1);
+                                count(2 * event as usize + 1, (b - a) as u64);
+                                if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                    follow.stated(a, b, event, model, start);
                                 }
-                                Err(want) => {
-                                    wanted = Some((want, a));
-                                    break;
+                            } else {
+                                match feed.queue(start, a, b, &mut made) {
+                                    Ok(()) => {
+                                        kept += b - a;
+                                        count(2 * event as usize, 1);
+                                        count(2 * event as usize + 1, (b - a) as u64);
+                                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                            follow.stated(a, b, event, model, start);
+                                        }
+                                    }
+                                    Err(want) => {
+                                        wanted = Some((want, a));
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -661,6 +708,14 @@ pub fn written(address: usize, len: usize, event: Event) {
                         true
                     });
                     let mut process = |a: usize, b: usize| -> bool {
+                        if in_place_ok {
+                            feed.queue_in_place(start, a, b, &in_place);
+                            let n = b - a;
+                            kept += n;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, n as u64);
+                            return true;
+                        }
                         match feed.queue_deferred(start, a, b, &mut made) {
                             Ok(data) => {
                                 if in_flight_guard.is_none() {
@@ -1706,6 +1761,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    crate::inplace::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -1861,10 +1917,20 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         .collect();
     host.copy_send(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
+    // queue ran behind the copy); an arena's piece by its arena; in-place
+    // section buffers deduplicated once per submission.
+    let mut in_place: Vec<ID3D12Resource> = Vec::new();
     for q in queued {
-        if q.arena.is_none() {
+        if q.inplace {
+            use windows::core::Interface;
+            if !in_place.iter().any(|b| b.as_raw() == q.buffer.as_raw()) {
+                in_place.push(q.buffer);
+            }
+        } else if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+    if !in_place.is_empty() {
+        crate::host::retire(in_place);
     }
 }
