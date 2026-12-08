@@ -1023,7 +1023,6 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
-    crate::heapahead::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1128,6 +1127,11 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    // Kick next frame's ahead-of-frame view-heap pass AFTER `host.present()` so
+    // `larp-heap-ahead` never competes with Present / DLSS FG evaluation or
+    // `Shown::Generated(0)` submission, while still running ahead of the next
+    // frame's first `ExecuteCommandLists`.
+    crate::heapahead::kick();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

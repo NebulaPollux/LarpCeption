@@ -997,14 +997,62 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
 
-/// A camera as the feature wants it. Vectors are rows and a matrix stands
-/// to their right, as in the title: translation in the fourth row.
+/// Upper bound on far-plane distance passed to DLSS-G when a title uses an
+/// infinite or very large far plane (`f32::INFINITY` / `f32::MAX`).
+const FAR_LIMIT: f64 = 1e30;
+
+/// Left-handed row-vector perspective (`+X` right, `+Y` up, `+Z` forward),
+/// matching NVIDIA NGX DLSS-G and Streamline (`sl::Constants`) conventions.
+/// Depth maps to `[0, 1]` (or `[1, 0]` when `depth_inverted` is true).
+fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, depth_inverted: bool) -> Option<(M4, M4, f32)> {
+    if !(near.is_finite()
+        && !far.is_nan()
+        && near > 0.0
+        && near < far.min(FAR_LIMIT)
+        && fov.is_finite()
+        && fov > 0.01
+        && fov < 3.1
+        && aspect.is_finite()
+        && aspect > 0.1
+        && aspect < 10.0)
+    {
+        return None;
+    }
+    let sy = 1.0 / (fov * 0.5).tan();
+    let sx = sy / aspect;
+    let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+        (false, false) => (far / (far - near), -near * far / (far - near)),
+        (false, true) => (-near / (far - near), near * far / (far - near)),
+        (true, false) => (1.0, -near),
+        (true, true) => (0.0, near),
+    };
+    let to_clip = [
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, a, 1.0],
+        [0.0, 0.0, b, 0.0],
+    ];
+    let from_clip = [
+        [1.0 / sx, 0.0, 0.0, 0.0],
+        [0.0, 1.0 / sy, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0 / b],
+        [0.0, 0.0, 1.0, -a / b],
+    ];
+    if !to_clip.iter().chain(&from_clip).flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((to_clip, from_clip, far.min(FAR_LIMIT) as f32))
+}
+
+/// A camera as the feature wants it: left-handed view space (`+X` right, `+Y`
+/// up, `+Z` forward), row vectors standing to the left of each matrix
+/// (translation in the fourth row).
 #[derive(Clone, Copy)]
 struct View {
-    /// Camera space to the world, and back.
+    /// Camera space (`+Z` forward) to the world, and back.
     to_world: M4,
     from_world: M4,
-    /// Camera space to clip space without jitter, and back.
+    /// Camera space (`+Z` forward) to clip space without jitter, and back.
     to_clip: M4,
     from_clip: M4,
     near: f32,
@@ -1017,7 +1065,9 @@ struct View {
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
-    /// names.
+    /// names. Converts the title's right-handed camera basis (`-Z` forward)
+    /// into DLSS-G's left-handed view space (`+Z` forward) so `to_clip`,
+    /// `from_clip`, `clip_to_prev_clip`, and `axes()` all agree.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
@@ -1034,42 +1084,46 @@ impl View {
         }
         // Whichever way round the record has them (the title swaps the
         // dispatch's two when its depth is inverted).
+        if camera.near.is_nan() || camera.far.is_nan() || inputs.planes.iter().any(|p| p.is_nan()) {
+            return None;
+        }
         let (near, far) = (f64::from(camera.near.min(camera.far)), f64::from(camera.near.max(camera.far)));
         let fov = f64::from(camera.fov_degrees).to_radians();
         let aspect = f64::from(camera.aspect);
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
-            return None;
-        }
         // The dispatch's planes and field of view come from this record.
         let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+        let close = |a: f64, b: f64| {
+            (a >= FAR_LIMIT && b >= FAR_LIMIT) || (a - b).abs() <= 1e-3 * a.abs().max(b.abs())
+        };
         if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
             return None;
         }
+        let (to_clip, from_clip, far_clamped) = perspective_lh(near, far, fov, aspect, inputs.depth_inverted)?;
+        // Convert the title's `-Z` forward basis into DLSS-G's `+Z` forward LH view space.
+        let forward = [-back[0], -back[1], -back[2]];
         let to_world = [
             [right[0], right[1], right[2], 0.0],
             [up[0], up[1], up[2], 0.0],
-            [back[0], back[1], back[2], 0.0],
+            [forward[0], forward[1], forward[2], 0.0],
             [at[0], at[1], at[2], 1.0],
         ];
-        // The inverse of a rotation and a translation.
+        // The inverse of an orthonormal basis and translation.
         let from_world = [
-            [right[0], up[0], back[0], 0.0],
-            [right[1], up[1], back[1], 0.0],
-            [right[2], up[2], back[2], 0.0],
-            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+            [right[0], up[0], forward[0], 0.0],
+            [right[1], up[1], forward[1], 0.0],
+            [right[2], up[2], forward[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, forward), 1.0],
         ];
-        // The camera looks down its negative third axis; depth runs from 0
-        // at the near plane to 1 at the far one, or the other way round.
-        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
-            (near / (far - near), near * far / (far - near))
-        } else {
-            (far / (near - far), near * far / (near - far))
-        };
-        let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
-        let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
-        Some(View { to_world, from_world, to_clip, from_clip, near: near as f32, far: far as f32, fov: fov as f32, aspect: aspect as f32 })
+        Some(View {
+            to_world,
+            from_world,
+            to_clip,
+            from_clip,
+            near: near as f32,
+            far: far_clamped,
+            fov: fov as f32,
+            aspect: aspect as f32,
+        })
     }
 
     /// This camera's clip space to `other`'s.
@@ -1080,8 +1134,8 @@ impl View {
     /// The camera in the world: its right, up and forward axes and its
     /// position.
     fn axes(&self) -> [[f32; 3]; 4] {
-        let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
-        [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+        let row = |i: usize| [0, 1, 2].map(|j| self.to_world[i][j] as f32);
+        [row(0), row(1), row(2), row(3)]
     }
 }
 
@@ -2330,6 +2384,16 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    // HIGHEST (+2): matches `larp-rawinput` and stays above `larp-heap-ahead`
+    // (+1) and normal/wake-boosted worker threads so the half-frame fence check
+    // and `Shown::Kept` flip are never jittered by background work.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
@@ -2471,33 +2535,41 @@ pub(crate) struct ForStreamline {
 /// title's camera.
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
 
+/// `LARP_FG_CAMERA=real` (default) passes exact left-handed per-frame title
+/// camera transforms to Streamline DLSS-G; `LARP_FG_CAMERA=projection` leaves
+/// camera motion solely to motion vectors (v1.2.6-rc.1 fallback).
+fn streamline_use_camera() -> bool {
+    static REAL: OnceLock<bool> = OnceLock::new();
+    *REAL.get_or_init(|| {
+        !std::env::var("LARP_FG_CAMERA")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "projection" | "static" | "identity" | "0" | "off"))
+    })
+}
+
 impl View {
-    /// No camera record: the camera at the origin looking down its negative
-    /// third axis, with the dispatch's planes, field of view and the render
+    /// No camera record: the camera at the origin looking down `+Z`
+    /// (left-handed), with the dispatch's planes, field of view and render
     /// size's aspect.
     fn projection_only(inputs: &Inputs) -> Option<View> {
-        let (near, far) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let fov = f64::from(inputs.fov);
-        let aspect = f64::from(inputs.render[0].max(1)) / f64::from(inputs.render[1].max(1));
-        if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1) {
+        if inputs.planes.iter().any(|p| p.is_nan()) || inputs.render.contains(&0) {
             return None;
         }
+        let near = f64::from(inputs.planes[0].min(inputs.planes[1]));
+        let far = f64::from(inputs.planes[0].max(inputs.planes[1]));
+        let fov = f64::from(inputs.fov);
+        let aspect = f64::from(inputs.render[0]) / f64::from(inputs.render[1]);
+        let (to_clip, from_clip, far_clamped) = perspective_lh(near, far, fov, aspect, inputs.depth_inverted)?;
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
-            (near / (far - near), near * far / (far - near))
-        } else {
-            (far / (near - far), near * far / (near - far))
-        };
-        let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
-        let from_clip = [[1.0 / sx, 0.0, 0.0, 0.0], [0.0, 1.0 / sy, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, -1.0, a / b]];
         Some(View {
             to_world: identity,
             from_world: identity,
             to_clip,
             from_clip,
             near: near as f32,
-            far: far as f32,
+            far: far_clamped,
             fov: fov as f32,
             aspect: aspect as f32,
         })
@@ -2505,11 +2577,27 @@ impl View {
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
-/// Streamline's frame generation; `None` without one or without a usable
-/// camera.
-pub(crate) fn for_streamline() -> Option<ForStreamline> {
+/// Streamline's frame generation. Always consumes the submitted frame even
+/// while generation is off so stale inputs do not leak across toggles.
+pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
-    let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    if !enabled {
+        *held(&SL_EARLIER) = None;
+        return None;
+    }
+    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
+        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
+            *held(&SL_EARLIER) = None;
+            return None;
+        }
+    }
+    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+        *held(&SL_EARLIER) = None;
+        return None;
+    }
+    let recorded = streamline_use_camera()
+        .then(|| inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)))
+        .flatten();
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
         NO_CAMERA.fetch_add(1, Relaxed);
@@ -2517,7 +2605,7 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
         return None;
     };
     let mut earlier_slot = held(&SL_EARLIER);
-    // A change between the title's camera and none starts anew.
+    // A change between the title's camera and projection-only starts anew.
     let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
     *earlier_slot = Some((view, camera));
     drop(earlier_slot);
@@ -2540,25 +2628,32 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
-    /// Streamline's common constants of the frame. As Darner gives them
-    /// (which shows generated frames under Proton): the jitter in render
-    /// pixels as the title's upscaler takes it, and the motion vector scale
-    /// to normalised screen space (FidelityFX's scale over the vectors'
-    /// size).
-    pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
+    /// Streamline's common constants of the frame in exact left-handed
+    /// row-vector layout: real per-frame camera transforms + clip-to-clip
+    /// reprojection when the title's camera is available, and clean history
+    /// resets across resolution or mode changes.
+    pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let [right, up, forward, at] = self.view.axes();
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let (clip_to_prev, prev_to_clip) = if self.camera {
+            (
+                single(&self.view.clip_to_clip_of(&self.earlier)),
+                single(&self.earlier.clip_to_clip_of(&self.view)),
+            )
+        } else {
+            (identity, identity)
+        };
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: single(&self.view.to_clip),
             clip_to_camera_view: single(&self.view.from_clip),
             clip_to_lens_clip: identity,
-            clip_to_prev_clip: single(&self.view.clip_to_clip_of(&self.earlier)),
-            prev_clip_to_clip: single(&self.earlier.clip_to_clip_of(&self.view)),
+            clip_to_prev_clip: clip_to_prev,
+            prev_clip_to_clip: prev_to_clip,
             jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
+            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: at,
             camera_up: up,
@@ -2572,11 +2667,92 @@ impl ForStreamline {
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset),
+            reset: abi::boolean(self.reset || reset_history),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod camera_math_tests {
+    use super::{M4, View, mul, perspective_lh};
+
+    fn mul_vec(v: [f64; 4], m: &M4) -> [f64; 4] {
+        [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum())
+    }
+
+    #[test]
+    fn perspective_lh_maps_positive_z_depth_and_inverts_cleanly() {
+        let near = 0.2;
+        let aspect = 2560.0 / 1440.0;
+        for far in [900.0, f64::INFINITY, f64::from(f32::MAX)] {
+            for inverted in [false, true] {
+                let (to_clip, from_clip, far_clamped) =
+                    perspective_lh(near, far, 1.0, aspect, inverted).expect("valid lh projection");
+                assert!(far_clamped.is_finite());
+                assert_eq!(to_clip[2][3], 1.0, "LH row-vector projection must set w = +z");
+                assert_eq!(from_clip[3][2], 1.0, "LH inverse projection must reconstruct +z");
+                let depth = |z: f64| to_clip[2][2] + to_clip[3][2] / z;
+                let near_ndc = if inverted { 1.0 } else { 0.0 };
+                assert!((depth(near) - near_ndc).abs() < 1e-9);
+                assert!((depth(far) - (1.0 - near_ndc)).abs() < 1e-9);
+                // Unproject a mid-depth point and verify +Z forward sign.
+                let z_mid = 10.0;
+                let clip = mul_vec([0.0, 0.0, z_mid, 1.0], &to_clip);
+                let ndc = [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3], 1.0];
+                let unproj = mul_vec(ndc, &from_clip);
+                let view_z = unproj[2] / unproj[3];
+                assert!((view_z - z_mid).abs() < 1e-6, "expected +10.0, got {view_z}");
+                // Exact matrix inverse.
+                let id = mul(&to_clip, &from_clip);
+                for (i, row) in id.iter().enumerate() {
+                    for (j, &v) in row.iter().enumerate() {
+                        assert!((v - f64::from(i == j)).abs() < 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lh_real_camera_reprojects_world_point_across_rotation_and_translation() {
+        let make_view = |yaw: f64, pos: [f64; 3]| {
+            let (s, c) = yaw.sin_cos();
+            let right = [c, 0.0, -s];
+            let up = [0.0, 1.0, 0.0];
+            let forward = [s, 0.0, c];
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let to_world = [
+                [right[0], right[1], right[2], 0.0],
+                [up[0], up[1], up[2], 0.0],
+                [forward[0], forward[1], forward[2], 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ];
+            let from_world = [
+                [right[0], up[0], forward[0], 0.0],
+                [right[1], up[1], forward[1], 0.0],
+                [right[2], up[2], forward[2], 0.0],
+                [-dot(pos, right), -dot(pos, up), -dot(pos, forward), 1.0],
+            ];
+            let (to_clip, from_clip, far) = perspective_lh(0.15, 5000.0, 1.0, 16.0 / 9.0, true).unwrap();
+            View { to_world, from_world, to_clip, from_clip, near: 0.15, far, fov: 1.0, aspect: 16.0 / 9.0 }
+        };
+        let prev = make_view(0.0, [0.0, 2.0, 0.0]);
+        let curr = make_view(0.12, [0.5, 2.1, 0.8]);
+        let world_pt = [3.0, 1.5, 18.0, 1.0];
+        let project = |v: &View| {
+            let c = mul_vec(mul_vec(world_pt, &v.from_world), &v.to_clip);
+            [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
+        };
+        let prev_ndc = project(&prev);
+        let curr_ndc = project(&curr);
+        let reproj = mul_vec([curr_ndc[0], curr_ndc[1], curr_ndc[2], 1.0], &curr.clip_to_clip_of(&prev));
+        let reproj_ndc = [reproj[0] / reproj[3], reproj[1] / reproj[3], reproj[2] / reproj[3]];
+        for i in 0..3 {
+            assert!((reproj_ndc[i] - prev_ndc[i]).abs() < 1e-6, "axis {i}: {reproj_ndc:?} vs {prev_ndc:?}");
         }
     }
 }
