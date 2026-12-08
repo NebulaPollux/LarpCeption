@@ -285,6 +285,20 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
         unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        // Surgical native-Rust recompilation of hot pure-CPU title functions (`LARP_RECOMP=1`,
+        // default ON for Mode 1 safe CPU set; `LARP_RECOMP=0` or per-subsystem `LARP_RECOMP_<MOD>=0`
+        // disables). Installed AFTER all larp hooks so every existing hook owns its prologue cleanly.
+        if known {
+            let _recomp = unsafe {
+                larp_recomp::apply_asked(
+                    image.base(),
+                    size,
+                    0,
+                    256,
+                    larp_recomp::mem::Callbacks::default(),
+                )
+            };
+        }
     }
     let late = LateDlls {
         host: resolver.host.clone(),
