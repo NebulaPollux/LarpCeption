@@ -156,7 +156,7 @@ impl Config {
                         cfg.ring = false;
                         cfg.readback = 0;
                         cfg.sync = true;
-                        cfg.render = false;
+                        cfg.render = true;
                         cfg.lookup = true;
                         cfg.alloc = true;
                         cfg.lod = true;
@@ -886,7 +886,7 @@ mod tests {
                 ring: false,
                 readback: 0,
                 sync: true,
-                render: false,
+                render: true,
                 lookup: true,
                 alloc: true,
                 lod: true,

@@ -32,6 +32,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 pub mod heapfeed;
+pub(crate) mod heapahead;
 pub mod inplace;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
