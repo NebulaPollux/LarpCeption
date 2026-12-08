@@ -151,12 +151,14 @@ impl Config {
                     "1" | "on" | "all" | "true" => {
                         // Pure-CPU subsystems only: `tables`, `ring`, `render`, and `readback`
                         // interact with `larp`'s own `subrender` array moves, `descriptor_tables`,
-                        // and `constant_uploads` hooks and stay off unless explicitly opted in.
+                        // and `constant_uploads` hooks (enabling `render` under 8 subrender workers
+                        // triggers DXGI_ERROR_DEVICE_HUNG 0x887A0006 in open world) and stay off
+                        // unless explicitly opted in via `LARP_RECOMP_RENDER=1`.
                         cfg.tables = false;
                         cfg.ring = false;
                         cfg.readback = 0;
                         cfg.sync = true;
-                        cfg.render = true;
+                        cfg.render = false;
                         cfg.lookup = true;
                         cfg.alloc = true;
                         cfg.lod = true;
@@ -886,7 +888,7 @@ mod tests {
                 ring: false,
                 readback: 0,
                 sync: true,
-                render: true,
+                render: false,
                 lookup: true,
                 alloc: true,
                 lod: true,
